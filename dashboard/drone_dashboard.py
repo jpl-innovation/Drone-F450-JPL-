@@ -897,6 +897,7 @@ function panels(){
   var X = rx();
   pill('pRx', X.pill, X.cls);
   linkCard(X, t);
+  piPanel(ls);
   if (!t) return;
 
   /* battery */
@@ -973,6 +974,8 @@ function panels(){
     return k + ' <b style="color:var(--text)">' + fmt(r[k], 0) + '</b>';
   }).join(' · ') + (r.timeouts ? ' · <span style="color:var(--warn)">timeouts ' + fmt(r.timeouts, 1) + '/s</span>' : '');
 
+}
+function piPanel(ls){
   renderRec();
   /* Pi */
   var pi = D.pi;
