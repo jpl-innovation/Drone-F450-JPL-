@@ -2,26 +2,57 @@
 # drone-sync: copy finished drone recordings to this laptop, then delete them from the Pi.
 # Runs every 30 s from a systemd user timer; does nothing when the drone is off or unreachable.
 # Only files the dashboard has finished (top-level *.mp4) are copied; the one being recorded sits in .part/.
+#
+# Same local network (home Wi-Fi, same hotspot): copies everything at full speed, uses no SIM data.
+# Any other path (the drone on 4G): copies too, but
+#   - at most DRONE_4G_BUDGET_MB per day (default 700 MB of your 2 GB/day SIM), oldest videos first;
+#     what does not fit waits for the next day or for a local network,
+#   - at most DRONE_4G_KBPS KB/s (default 200 = 1.6 Mbit/s), so the live video and telemetry keep working.
 PI="${DRONE_PI:-drone@100.74.229.8}"
 SRC="${DRONE_SRC:-/var/lib/drone-dashboard/recordings/}"
 DEST="${DRONE_DEST:-$HOME/Videos/drone}"
+BUDGET_MB="${DRONE_4G_BUDGET_MB:-700}"
+KBPS="${DRONE_4G_KBPS:-200}"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/drone-sync"
 SSH="ssh -i $HOME/.ssh/drone_sync -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=6"
 
-mkdir -p "$DEST/blackbox"
+mkdir -p "$DEST/blackbox" "$STATE"
+exec 9>"$STATE/lock"; flock -n 9 || exit 0          # one copy at a time (a slow 4G copy can take minutes)
 $SSH "$PI" true 2>/dev/null || exit 0
-# black-box files (small, a few hundred KB): copy whenever the drone is reachable, keep them on the Pi too
+
+# black-box files (a few hundred KB): always copy, keep them on the Pi too
 rsync -a --include='*.jsonl' --exclude='*' -e "$SSH" "$PI:/var/lib/drone-dashboard/blackbox/" "$DEST/blackbox/" 2>/dev/null
-# Only copy when the drone and this laptop are on the same local network (home Wi-Fi, same hotspot).
-# Over 4G a 10 min video is about 300 MB of SIM data. Set DRONE_SYNC_OVER_4G=1 to copy anyway.
-if [ -z "$DRONE_SYNC_OVER_4G" ]; then
-  case "$(tailscale ping -c 1 --timeout 5s "${PI#*@}" 2>/dev/null)" in
-    *"via 192.168."*|*"via 10."*|*"via 172."*) ;;
-    *) exit 0 ;;
-  esac
-fi
+
 before=$(find "$DEST" -maxdepth 1 -name '*.mp4' | wc -l)
-rsync -a --partial-dir=.rsync-partial --remove-source-files \
-      --include='*.mp4' --exclude='*' -e "$SSH" "$PI:$SRC" "$DEST/" || exit 0
+case "$(tailscale ping -c 1 --timeout 5s "${PI#*@}" 2>/dev/null)" in
+  *"via 192.168."*|*"via 10."*|*"via 172."*)
+    rsync -a --partial-dir=.rsync-partial --remove-source-files \
+          --include='*.mp4' --exclude='*' -e "$SSH" "$PI:$SRC" "$DEST/" || exit 0 ;;
+  *)
+    used_file="$STATE/4g-$(date +%F)"
+    used=$(cat "$used_file" 2>/dev/null || echo 0)
+    left=$((BUDGET_MB * 1000000 - used))
+    [ "$left" -gt 0 ] || exit 0
+    # pick the oldest finished videos that fit in what is left of today's budget
+    list="$STATE/files"; : > "$list"; total=0
+    $SSH "$PI" "find '$SRC' -maxdepth 1 -name '*.mp4' -printf '%s %f\n'" 2>/dev/null | sort -k2 > "$STATE/remote" || exit 0
+    while read -r size name; do
+      [ -n "$name" ] || continue
+      [ $((total + size)) -le "$left" ] || break
+      echo "$name" >> "$list"; total=$((total + size))
+    done < "$STATE/remote"
+    [ -s "$list" ] || exit 0
+    rsync -a --partial-dir=.rsync-partial --remove-source-files --bwlimit="$KBPS" \
+          --files-from="$list" -e "$SSH" "$PI:$SRC" "$DEST/"
+    # count what actually arrived against today's budget
+    got=0
+    while read -r name; do
+      [ -f "$DEST/$name" ] && got=$((got + $(stat -c %s "$DEST/$name")))
+    done < "$list"
+    echo $((used + got)) > "$used_file"
+    find "$STATE" -name '4g-*' -mtime +7 -delete ;;
+esac
+
 after=$(find "$DEST" -maxdepth 1 -name '*.mp4' | wc -l)
 if [ "$after" -gt "$before" ] && command -v notify-send >/dev/null 2>&1; then
   notify-send "Drone" "$((after - before)) new video(s) saved in $DEST"
