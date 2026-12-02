@@ -9,6 +9,14 @@ SSH="ssh -i $HOME/.ssh/drone_sync -o IdentitiesOnly=yes -o BatchMode=yes -o Conn
 
 mkdir -p "$DEST"
 $SSH "$PI" true 2>/dev/null || exit 0
+# Only copy when the drone and this laptop are on the same local network (home Wi-Fi, same hotspot).
+# Over 4G a 10 min video is about 300 MB of SIM data. Set DRONE_SYNC_OVER_4G=1 to copy anyway.
+if [ -z "$DRONE_SYNC_OVER_4G" ]; then
+  case "$(tailscale ping -c 1 --timeout 5s "${PI#*@}" 2>/dev/null)" in
+    *"via 192.168."*|*"via 10."*|*"via 172."*) ;;
+    *) exit 0 ;;
+  esac
+fi
 before=$(find "$DEST" -maxdepth 1 -name '*.mp4' | wc -l)
 rsync -a --partial-dir=.rsync-partial --remove-source-files \
       --include='*.mp4' --exclude='*' -e "$SSH" "$PI:$SRC" "$DEST/" || exit 0
