@@ -13,6 +13,7 @@ and answers GET requests only. The video comes straight from MediaMTX (port 8889
 
 Usage on the Pi:   python3 drone_dashboard.py            -> http://<pi>:8080
 Options:           --port 8080 --host 0.0.0.0 --udp-port 14650 --cells 3
+                   --lte-iface usb0 --data-file /var/lib/drone-dashboard/data.json (4G data counter)
                    --journal-cmd "journalctl -fu drone-telemetry -n 1 -o cat --no-pager"
 """
 import argparse
@@ -289,6 +290,17 @@ footer{font:11px var(--mono);color:var(--dim);display:flex;flex-wrap:wrap;gap:6p
       <div><span>RAM</span><b><span id="pRam">—</span><small>%</small></b></div>
     </div>
     <div class="nets" id="pNet"></div>
+    <div class="sub">4G data <em id="dIf" style="font-style:normal;color:var(--mute)">usb0</em></div>
+    <div class="kv">
+      <div><span>Sending now</span><b><span id="dTx">—</span><small>Mb/s</small></b></div>
+      <div><span>Receiving now</span><b><span id="dRx">—</span><small>Mb/s</small></b></div>
+      <div><span>Today</span><b id="dToday">—</b></div>
+      <div><span>Since Pi boot</span><b id="dSess">—</b></div>
+      <div><span>Total</span><b id="dTotal">—</b></div>
+      <div><span>At this rate</span><b id="dHour">—</b></div>
+    </div>
+    <div class="gbox" style="margin-top:8px"><div class="ghead"><span>Last 2 min · Mb/s</span><span><i style="color:var(--accent)">&#9632; sending</i> <i style="color:var(--mute)">&#9632; receiving</i></span></div><canvas id="dGraph" style="height:70px"></canvas></div>
+    <div style="font:11px var(--mono);color:var(--mute);margin-top:6px;line-height:1.5" id="dNote">—</div>
   </section>
 
   <section class="card c-link" id="cardLink">
@@ -346,12 +358,37 @@ footer{font:11px var(--mono);color:var(--dim);display:flex;flex-wrap:wrap;gap:6p
 var $ = function(id){ return document.getElementById(id); };
 var NS = 'http://www.w3.org/2000/svg';
 function store(k, v){ try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch(e){ return null; } }
+function drawLte(hist){
+  var cv = $('dGraph'); if (!cv) return;
+  var w = cv.clientWidth, hh = cv.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (!w) return;
+  if (cv.width !== Math.round(w * dpr)){ cv.width = Math.round(w * dpr); cv.height = Math.round(hh * dpr); }
+  var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, hh);
+  var mx = 0.5; hist.forEach(function(p){ mx = Math.max(mx, p[0] * 8 / 1e6, p[1] * 8 / 1e6); });
+  mx = Math.ceil(mx * 1.15 * 2) / 2;
+  g.strokeStyle = '#1f2a35'; g.lineWidth = 1; g.beginPath(); g.moveTo(0, hh - 0.5); g.lineTo(w, hh - 0.5); g.moveTo(0, hh / 2); g.lineTo(w, hh / 2); g.stroke();
+  g.fillStyle = '#6b7c8c'; g.font = '10px monospace'; g.fillText(mx.toFixed(1), 2, 10);
+  [[0, '#4dd0e1', 2], [1, '#7d8b99', 1.5]].forEach(function(sr){
+    g.strokeStyle = sr[1]; g.lineWidth = sr[2]; g.beginPath();
+    hist.forEach(function(p, i){
+      var x = w - (hist.length - 1 - i) * (w / 119), y = hh - 2 - (p[sr[0]] * 8 / 1e6) / mx * (hh - 14);
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    });
+    g.stroke();
+  });
+}
+function fmtBytes(n){
+  if (n == null || !isFinite(n)) return '—';
+  if (n < 1e6) return Math.round(n / 1e3) + ' KB';
+  if (n < 1e9) return (n / 1e6).toFixed(n < 1e8 ? 1 : 0) + ' MB';
+  return (n / 1e9).toFixed(2) + ' GB';
+}
 function fmt(x, n){ return (x == null || !isFinite(x)) ? '—' : Number(x).toFixed(n); }
 function clamp(x, a, b){ return Math.max(a, Math.min(b, x)); }
 function css(name){ return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 
 /* ================= state ================= */
-var D = { msg:null, tele:null, meta:null, pi:null, lastRx:0, age:null, src:null, flight:null, rc:null };
+var D = { msg:null, tele:null, meta:null, pi:null, lte:null, lastRx:0, age:null, src:null, flight:null, rc:null };
 var GL = { n:0, rate:null, rtt:null, t0:Date.now() };
 var disp = { roll:0, pitch:0, yaw:0, alt:0, has:false };
 var prefs = {
@@ -375,6 +412,7 @@ function connect(){
     if (m.tele) D.tele = m.tele;
     if (m.meta) D.meta = m.meta;
     if (m.pi) D.pi = m.pi;
+    if (m.lte) D.lte = m.lte;
     if (m.ver) $('fVer').textContent = 'dashboard v' + m.ver;
     if (m.events) addEvents(m.events);
     if (m.tele && m.seq !== lastHistSeq) sampleHist(m);
@@ -920,6 +958,25 @@ function panels(){
     $('pRam').textContent = pi.mem_used_pct != null ? pi.mem_used_pct : '—';
     var u = pi.uptime || 0;
     $('piUp').textContent = 'up ' + (u >= 3600 ? Math.floor(u / 3600) + 'h ' : '') + Math.floor((u % 3600) / 60) + 'm';
+    var L = D.lte;
+    if (L){
+      var mb = function(b){ return (b * 8 / 1e6); };
+      $('dIf').textContent = L.iface;
+      $('dTx').textContent = L.present ? fmt(mb(L.tx_rate), 2) : '—';
+      $('dRx').textContent = L.present ? fmt(mb(L.rx_rate), 2) : '—';
+      $('dToday').textContent = fmtBytes(L.today[0] + L.today[1]);
+      $('dSess').textContent = fmtBytes(L.session[0] + L.session[1]);
+      $('dTotal').textContent = fmtBytes(L.total[0] + L.total[1]);
+      var perH = (L.rx_rate + L.tx_rate) * 3600;
+      $('dHour').textContent = (L.present && perH > 72e6) ? fmtBytes(perH) + '/h' : 'idle';
+      var note = !L.present ? 'The 4G stick (' + L.iface + ') is not connected to the Pi.'
+        : L.active ? 'Internet goes through 4G now, so this uses your SIM data.'
+        : 'Internet goes through ' + (L.route || 'another link') + ' now, 4G is idle.';
+      note += ' Up ' + fmtBytes(L.today[1]) + ' / down ' + fmtBytes(L.today[0]) + ' today. Counting since ' + (L.since || '—') + '.';
+      if (L.saved === false) note += ' (totals are not being saved)';
+      $('dNote').textContent = note;
+      drawLte(L.hist || []);
+    }
     $('pNet').innerHTML = (pi.net || []).map(function(n){
       var label = n.name === 'tailscale0' ? 'tailscale' : n.name;
       return '<span class="tag ' + (n.up ? 'ok' : '') + '">' + label.replace(/[<>&]/g, '') + (n.dbm != null ? ' ' + n.dbm + ' dBm' : '') + (n.up ? ' ✓' : ' ✗') + '</span>';
@@ -1071,7 +1128,7 @@ videoStart();
 </html>
 '''
 
-VERSION = '2.2'
+VERSION = '2.3'
 cond = threading.Condition()
 S = {
     'seq': 0, 'tele': None, 'tele_t': None, 'src': None, 'udp_t': None,
@@ -1082,7 +1139,106 @@ EV = {'next': 1}
 HIST_N = 600  # 120 s at 5 Hz
 HIST = {k: deque(maxlen=HIST_N) for k in ('t', 'v', 'a', 'm1', 'm2', 'm3', 'm4', 'alt', 'lq')}
 HIST_LAST = {'t': 0.0}
-OPTS = {'cells': 3}
+OPTS = {'cells': 3, 'lte_iface': 'usb0', 'data_file': '/var/lib/drone-dashboard/data.json'}
+
+# ---- 4G data usage: bytes counted on the stick's network interface, saved so reboots do not lose them
+USAGE = {'since': None, 'total': [0, 0], 'days': {}, 'last': None, 'boot': None, 'session': [0, 0],
+         'rate': [0.0, 0.0], 'hist': deque(maxlen=120), 'last_info': None, 'prev_t': None, 'dirty': False, 'saved': 0.0, 'save_err': False, 'loaded': False}
+
+
+def usage_load():
+    USAGE['loaded'] = True
+    try:
+        with open(OPTS['data_file']) as f:
+            d = json.load(f)
+        USAGE['since'] = d.get('since')
+        USAGE['total'] = [int(d['total'][0]), int(d['total'][1])]
+        USAGE['days'] = {k: [int(v[0]), int(v[1])] for k, v in (d.get('days') or {}).items()}
+        USAGE['last'] = d.get('last')
+        USAGE['boot'] = d.get('boot')
+    except Exception:
+        pass
+    if not USAGE['since']:
+        USAGE['since'] = time.strftime('%Y-%m-%d')
+
+
+def usage_save(now):
+    if now - USAGE['saved'] < 30 or not USAGE['dirty']:
+        return
+    USAGE['saved'] = now
+    try:
+        d = {'since': USAGE['since'], 'total': USAGE['total'], 'days': USAGE['days'],
+             'last': USAGE['last'], 'boot': USAGE['boot']}
+        tmp = OPTS['data_file'] + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(d, f)
+        os.replace(tmp, OPTS['data_file'])
+        USAGE['dirty'] = False
+        USAGE['save_err'] = False
+    except Exception as exc:
+        if not USAGE['save_err']:
+            print('data usage: cannot save %s: %s' % (OPTS['data_file'], exc), file=sys.stderr, flush=True)
+        USAGE['save_err'] = True
+
+
+def default_route_iface():
+    # the interface that carries internet traffic = lowest-metric default route that is up
+    best = None
+    for line in (read('/proc/net/route', '') or '').splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 8 and f[1] == '00000000' and int(f[3], 16) & 2:
+            m = int(f[6])
+            if best is None or m < best[0]:
+                best = (m, f[0])
+    return best[1] if best else None
+
+
+def usage_update(now):
+    if not USAGE['loaded']:
+        usage_load()
+    iface = OPTS['lte_iface']
+    rx = read('/sys/class/net/%s/statistics/rx_bytes' % iface)
+    tx = read('/sys/class/net/%s/statistics/tx_bytes' % iface)
+    if rx is None or tx is None:
+        USAGE['rate'] = [0.0, 0.0]
+        USAGE['prev_t'] = None
+        return
+    rx, tx = int(rx), int(tx)
+    boot = (read('/proc/sys/kernel/random/boot_id', '') or '').strip()
+    last = USAGE['last']
+    if last is None:
+        d = [0, 0]
+    elif boot and boot != USAGE['boot']:
+        d = [rx, tx]  # new boot: the counters started from zero
+    else:
+        d = [rx - last[0] if rx >= last[0] else rx, tx - last[1] if tx >= last[1] else tx]
+    USAGE['last'], USAGE['boot'] = [rx, tx], boot
+    if d[0] or d[1]:
+        day = time.strftime('%Y-%m-%d')
+        cur = USAGE['days'].setdefault(day, [0, 0])
+        for i in (0, 1):
+            cur[i] += d[i]
+            USAGE['total'][i] += d[i]
+            USAGE['session'][i] += d[i]
+        for k in sorted(USAGE['days'])[:-60]:
+            del USAGE['days'][k]
+        USAGE['dirty'] = True
+    if USAGE['prev_t'] is not None and now > USAGE['prev_t']:
+        dt = now - USAGE['prev_t']
+        for i in (0, 1):
+            USAGE['rate'][i] = 0.5 * USAGE['rate'][i] + 0.5 * d[i] / dt
+    USAGE['prev_t'] = now
+    usage_save(now)
+
+
+def lte_info():
+    day = USAGE['days'].get(time.strftime('%Y-%m-%d'), [0, 0])
+    present = os.path.isdir('/sys/class/net/%s' % OPTS['lte_iface'])
+    return {'iface': OPTS['lte_iface'], 'present': present, 'active': default_route_iface() == OPTS['lte_iface'],
+            'route': default_route_iface(), 'rx_rate': round(USAGE['rate'][0]), 'tx_rate': round(USAGE['rate'][1]),
+            'hist': [[round(a), round(b)] for a, b in USAGE['hist']],
+            'today': day, 'session': USAGE['session'], 'total': USAGE['total'], 'since': USAGE['since'],
+            'saved': not USAGE['save_err']}
 
 
 def add_event(level, msg):
@@ -1320,6 +1476,20 @@ def pi_health_loop():
         time.sleep(2)
 
 
+def usage_loop():
+    # 1 Hz: count bytes on the 4G interface, keep 2 minutes of speed history for the live graph
+    while True:
+        try:
+            usage_update(time.monotonic())
+            USAGE['hist'].append((USAGE['rate'][1], USAGE['rate'][0]))
+            info = lte_info()
+            with cond:
+                USAGE['last_info'] = info
+        except Exception as exc:
+            print('data usage:', exc, file=sys.stderr, flush=True)
+        time.sleep(1.0)
+
+
 # ---------------------------------------------------------------- events
 def monitor_loop():
     link_ok = None
@@ -1418,7 +1588,8 @@ def build_msg(include_slow, last_ev):
         tele, t, src, seq = S['tele'], S['tele_t'], S['src'], S['seq']
         new_ev = [e for e in EVENTS if e['id'] > last_ev]
     msg = {'seq': seq, 'src': src, 'age': round(now - t, 2) if t else None, 'tele': tele,
-           'flight': flight_info(now), 'rc': rc_info(now), 'server_time': time.time()}
+           'flight': flight_info(now), 'rc': rc_info(now), 'server_time': time.time(),
+           'lte': USAGE.get('last_info')}
     if include_slow:
         msg['pi'] = S.get('pi')
         msg['meta'] = S.get('meta')
@@ -1520,14 +1691,18 @@ def main():
     ap.add_argument('--port', type=int, default=8080)
     ap.add_argument('--udp-port', type=int, default=14650)
     ap.add_argument('--cells', type=int, default=3, help='cell count if the FC does not report it')
+    ap.add_argument('--lte-iface', default='usb0', help='network interface of the 4G stick (for the data counter)')
+    ap.add_argument('--data-file', default=OPTS['data_file'], help='where the 4G data totals are saved')
     ap.add_argument('--journal-cmd', default='journalctl -fu drone-telemetry -n 1 -o cat --no-pager',
                     help="fallback source (old reader); 'off' to disable")
     args = ap.parse_args()
     OPTS['cells'] = args.cells
+    OPTS['lte_iface'], OPTS['data_file'] = args.lte_iface, args.data_file
     threading.Thread(target=udp_listener, args=(args.udp_port,), daemon=True).start()
     if args.journal_cmd != 'off':
         threading.Thread(target=journal_reader, args=(shlex.split(args.journal_cmd),), daemon=True).start()
     threading.Thread(target=pi_health_loop, daemon=True).start()
+    threading.Thread(target=usage_loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True

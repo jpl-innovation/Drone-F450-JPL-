@@ -13,6 +13,7 @@ and answers GET requests only. The video comes straight from MediaMTX (port 8889
 
 Usage on the Pi:   python3 drone_dashboard.py            -> http://<pi>:8080
 Options:           --port 8080 --host 0.0.0.0 --udp-port 14650 --cells 3
+                   --lte-iface usb0 --data-file /var/lib/drone-dashboard/data.json (4G data counter)
                    --journal-cmd "journalctl -fu drone-telemetry -n 1 -o cat --no-pager"
 """
 import argparse
@@ -31,7 +32,7 @@ from urllib.parse import parse_qs, urlparse
 
 INDEX_HTML = r'''__INDEX_HTML__'''
 
-VERSION = '2.2'
+VERSION = '2.3'
 cond = threading.Condition()
 S = {
     'seq': 0, 'tele': None, 'tele_t': None, 'src': None, 'udp_t': None,
@@ -42,7 +43,106 @@ EV = {'next': 1}
 HIST_N = 600  # 120 s at 5 Hz
 HIST = {k: deque(maxlen=HIST_N) for k in ('t', 'v', 'a', 'm1', 'm2', 'm3', 'm4', 'alt', 'lq')}
 HIST_LAST = {'t': 0.0}
-OPTS = {'cells': 3}
+OPTS = {'cells': 3, 'lte_iface': 'usb0', 'data_file': '/var/lib/drone-dashboard/data.json'}
+
+# ---- 4G data usage: bytes counted on the stick's network interface, saved so reboots do not lose them
+USAGE = {'since': None, 'total': [0, 0], 'days': {}, 'last': None, 'boot': None, 'session': [0, 0],
+         'rate': [0.0, 0.0], 'hist': deque(maxlen=120), 'last_info': None, 'prev_t': None, 'dirty': False, 'saved': 0.0, 'save_err': False, 'loaded': False}
+
+
+def usage_load():
+    USAGE['loaded'] = True
+    try:
+        with open(OPTS['data_file']) as f:
+            d = json.load(f)
+        USAGE['since'] = d.get('since')
+        USAGE['total'] = [int(d['total'][0]), int(d['total'][1])]
+        USAGE['days'] = {k: [int(v[0]), int(v[1])] for k, v in (d.get('days') or {}).items()}
+        USAGE['last'] = d.get('last')
+        USAGE['boot'] = d.get('boot')
+    except Exception:
+        pass
+    if not USAGE['since']:
+        USAGE['since'] = time.strftime('%Y-%m-%d')
+
+
+def usage_save(now):
+    if now - USAGE['saved'] < 30 or not USAGE['dirty']:
+        return
+    USAGE['saved'] = now
+    try:
+        d = {'since': USAGE['since'], 'total': USAGE['total'], 'days': USAGE['days'],
+             'last': USAGE['last'], 'boot': USAGE['boot']}
+        tmp = OPTS['data_file'] + '.tmp'
+        with open(tmp, 'w') as f:
+            json.dump(d, f)
+        os.replace(tmp, OPTS['data_file'])
+        USAGE['dirty'] = False
+        USAGE['save_err'] = False
+    except Exception as exc:
+        if not USAGE['save_err']:
+            print('data usage: cannot save %s: %s' % (OPTS['data_file'], exc), file=sys.stderr, flush=True)
+        USAGE['save_err'] = True
+
+
+def default_route_iface():
+    # the interface that carries internet traffic = lowest-metric default route that is up
+    best = None
+    for line in (read('/proc/net/route', '') or '').splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 8 and f[1] == '00000000' and int(f[3], 16) & 2:
+            m = int(f[6])
+            if best is None or m < best[0]:
+                best = (m, f[0])
+    return best[1] if best else None
+
+
+def usage_update(now):
+    if not USAGE['loaded']:
+        usage_load()
+    iface = OPTS['lte_iface']
+    rx = read('/sys/class/net/%s/statistics/rx_bytes' % iface)
+    tx = read('/sys/class/net/%s/statistics/tx_bytes' % iface)
+    if rx is None or tx is None:
+        USAGE['rate'] = [0.0, 0.0]
+        USAGE['prev_t'] = None
+        return
+    rx, tx = int(rx), int(tx)
+    boot = (read('/proc/sys/kernel/random/boot_id', '') or '').strip()
+    last = USAGE['last']
+    if last is None:
+        d = [0, 0]
+    elif boot and boot != USAGE['boot']:
+        d = [rx, tx]  # new boot: the counters started from zero
+    else:
+        d = [rx - last[0] if rx >= last[0] else rx, tx - last[1] if tx >= last[1] else tx]
+    USAGE['last'], USAGE['boot'] = [rx, tx], boot
+    if d[0] or d[1]:
+        day = time.strftime('%Y-%m-%d')
+        cur = USAGE['days'].setdefault(day, [0, 0])
+        for i in (0, 1):
+            cur[i] += d[i]
+            USAGE['total'][i] += d[i]
+            USAGE['session'][i] += d[i]
+        for k in sorted(USAGE['days'])[:-60]:
+            del USAGE['days'][k]
+        USAGE['dirty'] = True
+    if USAGE['prev_t'] is not None and now > USAGE['prev_t']:
+        dt = now - USAGE['prev_t']
+        for i in (0, 1):
+            USAGE['rate'][i] = 0.5 * USAGE['rate'][i] + 0.5 * d[i] / dt
+    USAGE['prev_t'] = now
+    usage_save(now)
+
+
+def lte_info():
+    day = USAGE['days'].get(time.strftime('%Y-%m-%d'), [0, 0])
+    present = os.path.isdir('/sys/class/net/%s' % OPTS['lte_iface'])
+    return {'iface': OPTS['lte_iface'], 'present': present, 'active': default_route_iface() == OPTS['lte_iface'],
+            'route': default_route_iface(), 'rx_rate': round(USAGE['rate'][0]), 'tx_rate': round(USAGE['rate'][1]),
+            'hist': [[round(a), round(b)] for a, b in USAGE['hist']],
+            'today': day, 'session': USAGE['session'], 'total': USAGE['total'], 'since': USAGE['since'],
+            'saved': not USAGE['save_err']}
 
 
 def add_event(level, msg):
@@ -280,6 +380,20 @@ def pi_health_loop():
         time.sleep(2)
 
 
+def usage_loop():
+    # 1 Hz: count bytes on the 4G interface, keep 2 minutes of speed history for the live graph
+    while True:
+        try:
+            usage_update(time.monotonic())
+            USAGE['hist'].append((USAGE['rate'][1], USAGE['rate'][0]))
+            info = lte_info()
+            with cond:
+                USAGE['last_info'] = info
+        except Exception as exc:
+            print('data usage:', exc, file=sys.stderr, flush=True)
+        time.sleep(1.0)
+
+
 # ---------------------------------------------------------------- events
 def monitor_loop():
     link_ok = None
@@ -378,7 +492,8 @@ def build_msg(include_slow, last_ev):
         tele, t, src, seq = S['tele'], S['tele_t'], S['src'], S['seq']
         new_ev = [e for e in EVENTS if e['id'] > last_ev]
     msg = {'seq': seq, 'src': src, 'age': round(now - t, 2) if t else None, 'tele': tele,
-           'flight': flight_info(now), 'rc': rc_info(now), 'server_time': time.time()}
+           'flight': flight_info(now), 'rc': rc_info(now), 'server_time': time.time(),
+           'lte': USAGE.get('last_info')}
     if include_slow:
         msg['pi'] = S.get('pi')
         msg['meta'] = S.get('meta')
@@ -480,14 +595,18 @@ def main():
     ap.add_argument('--port', type=int, default=8080)
     ap.add_argument('--udp-port', type=int, default=14650)
     ap.add_argument('--cells', type=int, default=3, help='cell count if the FC does not report it')
+    ap.add_argument('--lte-iface', default='usb0', help='network interface of the 4G stick (for the data counter)')
+    ap.add_argument('--data-file', default=OPTS['data_file'], help='where the 4G data totals are saved')
     ap.add_argument('--journal-cmd', default='journalctl -fu drone-telemetry -n 1 -o cat --no-pager',
                     help="fallback source (old reader); 'off' to disable")
     args = ap.parse_args()
     OPTS['cells'] = args.cells
+    OPTS['lte_iface'], OPTS['data_file'] = args.lte_iface, args.data_file
     threading.Thread(target=udp_listener, args=(args.udp_port,), daemon=True).start()
     if args.journal_cmd != 'off':
         threading.Thread(target=journal_reader, args=(shlex.split(args.journal_cmd),), daemon=True).start()
     threading.Thread(target=pi_health_loop, daemon=True).start()
+    threading.Thread(target=usage_loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True

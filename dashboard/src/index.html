@@ -258,6 +258,17 @@ footer{font:11px var(--mono);color:var(--dim);display:flex;flex-wrap:wrap;gap:6p
       <div><span>RAM</span><b><span id="pRam">—</span><small>%</small></b></div>
     </div>
     <div class="nets" id="pNet"></div>
+    <div class="sub">4G data <em id="dIf" style="font-style:normal;color:var(--mute)">usb0</em></div>
+    <div class="kv">
+      <div><span>Sending now</span><b><span id="dTx">—</span><small>Mb/s</small></b></div>
+      <div><span>Receiving now</span><b><span id="dRx">—</span><small>Mb/s</small></b></div>
+      <div><span>Today</span><b id="dToday">—</b></div>
+      <div><span>Since Pi boot</span><b id="dSess">—</b></div>
+      <div><span>Total</span><b id="dTotal">—</b></div>
+      <div><span>At this rate</span><b id="dHour">—</b></div>
+    </div>
+    <div class="gbox" style="margin-top:8px"><div class="ghead"><span>Last 2 min · Mb/s</span><span><i style="color:var(--accent)">&#9632; sending</i> <i style="color:var(--mute)">&#9632; receiving</i></span></div><canvas id="dGraph" style="height:70px"></canvas></div>
+    <div style="font:11px var(--mono);color:var(--mute);margin-top:6px;line-height:1.5" id="dNote">—</div>
   </section>
 
   <section class="card c-link" id="cardLink">
@@ -315,12 +326,37 @@ footer{font:11px var(--mono);color:var(--dim);display:flex;flex-wrap:wrap;gap:6p
 var $ = function(id){ return document.getElementById(id); };
 var NS = 'http://www.w3.org/2000/svg';
 function store(k, v){ try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch(e){ return null; } }
+function drawLte(hist){
+  var cv = $('dGraph'); if (!cv) return;
+  var w = cv.clientWidth, hh = cv.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (!w) return;
+  if (cv.width !== Math.round(w * dpr)){ cv.width = Math.round(w * dpr); cv.height = Math.round(hh * dpr); }
+  var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, hh);
+  var mx = 0.5; hist.forEach(function(p){ mx = Math.max(mx, p[0] * 8 / 1e6, p[1] * 8 / 1e6); });
+  mx = Math.ceil(mx * 1.15 * 2) / 2;
+  g.strokeStyle = '#1f2a35'; g.lineWidth = 1; g.beginPath(); g.moveTo(0, hh - 0.5); g.lineTo(w, hh - 0.5); g.moveTo(0, hh / 2); g.lineTo(w, hh / 2); g.stroke();
+  g.fillStyle = '#6b7c8c'; g.font = '10px monospace'; g.fillText(mx.toFixed(1), 2, 10);
+  [[0, '#4dd0e1', 2], [1, '#7d8b99', 1.5]].forEach(function(sr){
+    g.strokeStyle = sr[1]; g.lineWidth = sr[2]; g.beginPath();
+    hist.forEach(function(p, i){
+      var x = w - (hist.length - 1 - i) * (w / 119), y = hh - 2 - (p[sr[0]] * 8 / 1e6) / mx * (hh - 14);
+      if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+    });
+    g.stroke();
+  });
+}
+function fmtBytes(n){
+  if (n == null || !isFinite(n)) return '—';
+  if (n < 1e6) return Math.round(n / 1e3) + ' KB';
+  if (n < 1e9) return (n / 1e6).toFixed(n < 1e8 ? 1 : 0) + ' MB';
+  return (n / 1e9).toFixed(2) + ' GB';
+}
 function fmt(x, n){ return (x == null || !isFinite(x)) ? '—' : Number(x).toFixed(n); }
 function clamp(x, a, b){ return Math.max(a, Math.min(b, x)); }
 function css(name){ return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 
 /* ================= state ================= */
-var D = { msg:null, tele:null, meta:null, pi:null, lastRx:0, age:null, src:null, flight:null, rc:null };
+var D = { msg:null, tele:null, meta:null, pi:null, lte:null, lastRx:0, age:null, src:null, flight:null, rc:null };
 var GL = { n:0, rate:null, rtt:null, t0:Date.now() };
 var disp = { roll:0, pitch:0, yaw:0, alt:0, has:false };
 var prefs = {
@@ -344,6 +380,7 @@ function connect(){
     if (m.tele) D.tele = m.tele;
     if (m.meta) D.meta = m.meta;
     if (m.pi) D.pi = m.pi;
+    if (m.lte) D.lte = m.lte;
     if (m.ver) $('fVer').textContent = 'dashboard v' + m.ver;
     if (m.events) addEvents(m.events);
     if (m.tele && m.seq !== lastHistSeq) sampleHist(m);
@@ -889,6 +926,25 @@ function panels(){
     $('pRam').textContent = pi.mem_used_pct != null ? pi.mem_used_pct : '—';
     var u = pi.uptime || 0;
     $('piUp').textContent = 'up ' + (u >= 3600 ? Math.floor(u / 3600) + 'h ' : '') + Math.floor((u % 3600) / 60) + 'm';
+    var L = D.lte;
+    if (L){
+      var mb = function(b){ return (b * 8 / 1e6); };
+      $('dIf').textContent = L.iface;
+      $('dTx').textContent = L.present ? fmt(mb(L.tx_rate), 2) : '—';
+      $('dRx').textContent = L.present ? fmt(mb(L.rx_rate), 2) : '—';
+      $('dToday').textContent = fmtBytes(L.today[0] + L.today[1]);
+      $('dSess').textContent = fmtBytes(L.session[0] + L.session[1]);
+      $('dTotal').textContent = fmtBytes(L.total[0] + L.total[1]);
+      var perH = (L.rx_rate + L.tx_rate) * 3600;
+      $('dHour').textContent = (L.present && perH > 72e6) ? fmtBytes(perH) + '/h' : 'idle';
+      var note = !L.present ? 'The 4G stick (' + L.iface + ') is not connected to the Pi.'
+        : L.active ? 'Internet goes through 4G now, so this uses your SIM data.'
+        : 'Internet goes through ' + (L.route || 'another link') + ' now, 4G is idle.';
+      note += ' Up ' + fmtBytes(L.today[1]) + ' / down ' + fmtBytes(L.today[0]) + ' today. Counting since ' + (L.since || '—') + '.';
+      if (L.saved === false) note += ' (totals are not being saved)';
+      $('dNote').textContent = note;
+      drawLte(L.hist || []);
+    }
     $('pNet').innerHTML = (pi.net || []).map(function(n){
       var label = n.name === 'tailscale0' ? 'tailscale' : n.name;
       return '<span class="tag ' + (n.up ? 'ok' : '') + '">' + label.replace(/[<>&]/g, '') + (n.dbm != null ? ' ' + n.dbm + ' dBm' : '') + (n.up ? ' ✓' : ' ✗') + '</span>';

@@ -10,6 +10,7 @@ ExecStart=/usr/bin/python3 /home/drone/drone-dashboard/drone_dashboard.py --host
 Restart=always
 RestartSec=2
 NoNewPrivileges=true
+StateDirectory=drone-dashboard
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=true
