@@ -1,0 +1,6 @@
+[Unit]
+Description=Copy finished drone recordings to this laptop
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/drone-sync

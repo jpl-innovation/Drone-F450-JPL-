@@ -69,6 +69,10 @@ input[type=checkbox]{accent-color:var(--accent)}
 @media (max-width:720px){.screen{aspect-ratio:4/3}}
 .screen>*{position:absolute;inset:0;width:100%;height:100%}
 #vid{object-fit:cover;background:#000}
+.recbtn{font:700 11px var(--mono);letter-spacing:.08em;padding:3px 10px;border-radius:6px;border:1px solid var(--edge2);background:var(--panel2);color:var(--text);cursor:pointer}
+.recbtn.on{background:#4a1a1a;border-color:var(--bad);color:#ffb4b4}.recbtn:disabled{opacity:.5;cursor:default}
+.recbtn.on::before{content:"";display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--bad);margin-right:6px;animation:recblink 1s infinite}
+@keyframes recblink{50%{opacity:.25}}
 #vframe{border:0;background:#000}
 #vframe[hidden]{display:none}
 #synth,#hud{display:block}
@@ -181,6 +185,7 @@ footer{font:11px var(--mono);color:var(--dim);display:flex;flex-wrap:wrap;gap:6p
       <span>VIDEO <b id="vState">off</b> <span id="vStats"></span></span>
       <span>SOURCE <b id="srcName">—</b></span>
       <span>ATT <b id="rAtt">—</b> Hz · DATA <b id="rAll">—</b></span>
+      <span><button type="button" class="recbtn" id="bRec">&#9679; REC</button> <span id="recNote" style="color:var(--mute)"></span></span>
       <span><a id="vLink" href="#" target="_blank" rel="noopener">open camera page ↗</a></span>
     </div>
   </section>
@@ -326,6 +331,31 @@ footer{font:11px var(--mono);color:var(--dim);display:flex;flex-wrap:wrap;gap:6p
 var $ = function(id){ return document.getElementById(id); };
 var NS = 'http://www.w3.org/2000/svg';
 function store(k, v){ try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch(e){ return null; } }
+var recBusy = false, recMsg = '';
+function renderRec(){
+  var R = D.rec, b = $('bRec'), note = $('recNote');
+  if (!R) return;
+  var on = R.on, mm = function(s){ return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2); };
+  b.classList.toggle('on', on);
+  b.textContent = on ? 'STOP ' + mm(R.secs) + ' · ' + fmtBytes(R.size) : '\u25CF REC';
+  b.disabled = recBusy || (!R.ok && !on);
+  var t = '';
+  if (recMsg) t = recMsg;
+  else if (!R.ok && !on) t = 'ffmpeg missing on the Pi';
+  else if (R.err && !on) t = R.err;
+  else if (on) t = 'saving to the Pi, sent to your laptop after STOP';
+  else if (R.pending && R.pending.length) t = R.pending.length + ' file' + (R.pending.length > 1 ? 's' : '') + ' waiting for your laptop (' + fmtBytes(R.pending.reduce(function(a, f){ return a + f.size; }, 0)) + ')';
+  else if (R.last) t = 'last: ' + R.last.name + ' (' + fmtBytes(R.last.size) + ') sent';
+  note.textContent = t;
+}
+$('bRec').addEventListener('click', function(){
+  var on = D.rec && D.rec.on; recBusy = true; recMsg = ''; renderRec();
+  fetch('api/rec/' + (on ? 'stop' : 'start'), { method:'POST', headers:{ 'Content-Type':'application/json', 'X-Drone-Rec':'1' }, body:'{}' })
+    .then(function(r){ return r.json(); })
+    .then(function(j){ if (j.rec) D.rec = j.rec; recMsg = j.ok ? '' : j.msg; })
+    .catch(function(){ recMsg = 'could not reach the dashboard'; })
+    .then(function(){ recBusy = false; renderRec(); });
+});
 function drawLte(hist){
   var cv = $('dGraph'); if (!cv) return;
   var w = cv.clientWidth, hh = cv.clientHeight, dpr = window.devicePixelRatio || 1;
@@ -356,7 +386,7 @@ function clamp(x, a, b){ return Math.max(a, Math.min(b, x)); }
 function css(name){ return getComputedStyle(document.documentElement).getPropertyValue(name).trim(); }
 
 /* ================= state ================= */
-var D = { msg:null, tele:null, meta:null, pi:null, lte:null, lastRx:0, age:null, src:null, flight:null, rc:null };
+var D = { msg:null, tele:null, meta:null, pi:null, lte:null, rec:null, lastRx:0, age:null, src:null, flight:null, rc:null };
 var GL = { n:0, rate:null, rtt:null, t0:Date.now() };
 var disp = { roll:0, pitch:0, yaw:0, alt:0, has:false };
 var prefs = {
@@ -381,6 +411,7 @@ function connect(){
     if (m.meta) D.meta = m.meta;
     if (m.pi) D.pi = m.pi;
     if (m.lte) D.lte = m.lte;
+    if (m.rec) D.rec = m.rec;
     if (m.ver) $('fVer').textContent = 'dashboard v' + m.ver;
     if (m.events) addEvents(m.events);
     if (m.tele && m.seq !== lastHistSeq) sampleHist(m);
@@ -907,6 +938,7 @@ function panels(){
     return k + ' <b style="color:var(--text)">' + fmt(r[k], 0) + '</b>';
   }).join(' · ') + (r.timeouts ? ' · <span style="color:var(--warn)">timeouts ' + fmt(r.timeouts, 1) + '/s</span>' : '');
 
+  renderRec();
   /* Pi */
   var pi = D.pi;
   if (pi){

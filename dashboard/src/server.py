@@ -8,8 +8,8 @@ Data sources (in order of preference):
      so the page still works with the v1 reader.
 Pi health (CPU temperature, under-voltage, load, network) is read locally every 2 s.
 
-Safety: it never opens the flight controller's serial port, never sends anything to the FC,
-and answers GET requests only. The video comes straight from MediaMTX (port 8889) to the browser.
+Safety: it never opens the flight controller's serial port and never sends anything to the FC.
+It answers GET requests, plus two guarded POSTs that only start/stop the video recording. The video comes straight from MediaMTX (port 8889) to the browser.
 
 Usage on the Pi:   python3 drone_dashboard.py            -> http://<pi>:8080
 Options:           --port 8080 --host 0.0.0.0 --udp-port 14650 --cells 3
@@ -21,6 +21,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -32,7 +34,7 @@ from urllib.parse import parse_qs, urlparse
 
 INDEX_HTML = r'''__INDEX_HTML__'''
 
-VERSION = '2.3'
+VERSION = '2.4'
 cond = threading.Condition()
 S = {
     'seq': 0, 'tele': None, 'tele_t': None, 'src': None, 'udp_t': None,
@@ -43,7 +45,9 @@ EV = {'next': 1}
 HIST_N = 600  # 120 s at 5 Hz
 HIST = {k: deque(maxlen=HIST_N) for k in ('t', 'v', 'a', 'm1', 'm2', 'm3', 'm4', 'alt', 'lq')}
 HIST_LAST = {'t': 0.0}
-OPTS = {'cells': 3, 'lte_iface': 'usb0', 'data_file': '/var/lib/drone-dashboard/data.json'}
+OPTS = {'cells': 3, 'lte_iface': 'usb0', 'data_file': '/var/lib/drone-dashboard/data.json',
+        'rec_dir': '/var/lib/drone-dashboard/recordings', 'rec_url': 'rtsp://127.0.0.1:8554/cam',
+        'rec_max_min': 90, 'rec_min_free_gb': 1.0}
 
 # ---- 4G data usage: bytes counted on the stick's network interface, saved so reboots do not lose them
 USAGE = {'since': None, 'total': [0, 0], 'days': {}, 'last': None, 'boot': None, 'session': [0, 0],
@@ -380,10 +384,142 @@ def pi_health_loop():
         time.sleep(2)
 
 
+# ---- video recording: the Pi copies the camera stream (no re-encoding) into an mp4 while you press REC.
+# The file is written in .part/ and moved to the recordings folder when you press STOP, so a sync tool
+# never picks up a half-written file. Fragmented mp4: still playable if the power is cut.
+REC = {'proc': None, 'part': None, 'name': None, 'start': None, 'err': None, 'last': None, 'log': None,
+       'info': {'ok': True, 'on': False, 'secs': 0, 'size': 0, 'name': None, 'err': None, 'last': None,
+                'pending': [], 'free_gb': None}}
+REC_LOCK = threading.RLock()
+
+
+def rec_tail(path):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 400))
+            return f.read().decode('utf-8', 'replace').strip().splitlines()[-1][:160]
+    except Exception:
+        return ''
+
+
+def rec_finish(reason):
+    """Stop ffmpeg (if running), move the finished file to the recordings folder. Call with REC_LOCK held."""
+    proc, part, name = REC['proc'], REC['part'], REC['name']
+    if not proc:
+        return
+    if proc.poll() is None:
+        try:
+            proc.send_signal(signal.SIGINT)  # ffmpeg finishes the file cleanly on SIGINT
+            proc.wait(timeout=8)
+        except Exception:
+            proc.kill()
+            proc.wait()
+    secs = int(time.monotonic() - REC['start'])
+    size = os.path.getsize(part) if part and os.path.exists(part) else 0
+    tail = rec_tail(REC['log'])
+    REC.update(proc=None, part=None, start=None)
+    if size > 4096:
+        dest = os.path.join(OPTS['rec_dir'], name)
+        os.replace(part, dest)
+        REC['last'] = {'name': name, 'size': size, 'secs': secs}
+        REC['err'] = None
+        add_event('info', 'Recording saved: %s (%.1f MB, %d:%02d) %s' % (name, size / 1e6, secs // 60, secs % 60, reason))
+    else:
+        if part and os.path.exists(part):
+            os.remove(part)
+        REC['err'] = 'Nothing was recorded' + (': ' + tail if tail else '. Is the camera working?')
+        add_event('bad', REC['err'])
+
+
+def rec_start():
+    with REC_LOCK:
+        if REC['proc'] and REC['proc'].poll() is None:
+            return True, 'already recording'
+        ffmpeg = shutil.which('ffmpeg')
+        if not ffmpeg:
+            return False, 'ffmpeg is not installed on the Pi (sudo apt install ffmpeg)'
+        part_dir = os.path.join(OPTS['rec_dir'], '.part')
+        try:
+            os.makedirs(part_dir, exist_ok=True)
+            free = shutil.disk_usage(OPTS['rec_dir']).free / 1e9
+        except Exception as exc:
+            return False, 'cannot use %s: %s' % (OPTS['rec_dir'], exc)
+        if free < OPTS['rec_min_free_gb']:
+            return False, 'SD card almost full (%.1f GB free)' % free
+        name = time.strftime('flight-%Y-%m-%d_%H-%M-%S.mp4')
+        part = os.path.join(part_dir, name)
+        log = os.path.join(part_dir, 'ffmpeg.log')
+        cmd = [ffmpeg, '-hide_banner', '-loglevel', 'warning', '-rtsp_transport', 'tcp', '-i', OPTS['rec_url'],
+               '-map', '0:v:0', '-c', 'copy', '-an',
+               '-movflags', '+frag_keyframe+empty_moov+default_base_moof', '-f', 'mp4', '-y', part]
+        with open(log, 'wb') as lf:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf)
+        REC.update(proc=proc, part=part, name=name, start=time.monotonic(), err=None, log=log)
+        add_event('info', 'Recording started: ' + name)
+        return True, 'started'
+
+
+def rec_stop():
+    with REC_LOCK:
+        if not REC['proc']:
+            return True, 'not recording'
+        rec_finish('(stopped)')
+        return True, 'stopped'
+
+
+def rec_recover():
+    """After a crash or restart: move any file left in .part/ to the recordings folder."""
+    part_dir = os.path.join(OPTS['rec_dir'], '.part')
+    try:
+        for f in os.listdir(part_dir):
+            if f.endswith('.mp4'):
+                src = os.path.join(part_dir, f)
+                if os.path.getsize(src) > 4096:
+                    os.replace(src, os.path.join(OPTS['rec_dir'], f[:-4] + '-recovered.mp4'))
+                else:
+                    os.remove(src)
+    except Exception:
+        pass
+
+
+def rec_poll():
+    """1 Hz: notice ffmpeg ending, enforce the time and space limits, refresh the numbers the page shows."""
+    with REC_LOCK:
+        proc = REC['proc']
+        info = REC['info']
+        try:
+            free = shutil.disk_usage(OPTS['rec_dir'] if os.path.isdir(OPTS['rec_dir']) else '/').free / 1e9
+        except Exception:
+            free = None
+        if proc:
+            secs = time.monotonic() - REC['start']
+            if proc.poll() is not None:
+                rec_finish('(recording ended)')
+            elif secs > OPTS['rec_max_min'] * 60:
+                rec_finish('(time limit %d min)' % OPTS['rec_max_min'])
+            elif free is not None and free < OPTS['rec_min_free_gb']:
+                rec_finish('(SD card almost full)')
+        pending = []
+        try:
+            for f in sorted(os.listdir(OPTS['rec_dir'])):
+                if f.endswith('.mp4'):
+                    pending.append({'name': f, 'size': os.path.getsize(os.path.join(OPTS['rec_dir'], f))})
+        except Exception:
+            pass
+        on = bool(REC['proc'])
+        info.update({'ok': shutil.which('ffmpeg') is not None, 'on': on,
+                     'secs': int(time.monotonic() - REC['start']) if on else 0,
+                     'size': os.path.getsize(REC['part']) if on and os.path.exists(REC['part']) else 0,
+                     'name': REC['name'] if on else None, 'err': REC['err'], 'last': REC['last'],
+                     'pending': pending, 'free_gb': round(free, 1) if free is not None else None})
+
+
 def usage_loop():
     # 1 Hz: count bytes on the 4G interface, keep 2 minutes of speed history for the live graph
     while True:
         try:
+            rec_poll()
             usage_update(time.monotonic())
             USAGE['hist'].append((USAGE['rate'][1], USAGE['rate'][0]))
             info = lte_info()
@@ -493,7 +629,7 @@ def build_msg(include_slow, last_ev):
         new_ev = [e for e in EVENTS if e['id'] > last_ev]
     msg = {'seq': seq, 'src': src, 'age': round(now - t, 2) if t else None, 'tele': tele,
            'flight': flight_info(now), 'rc': rc_info(now), 'server_time': time.time(),
-           'lte': USAGE.get('last_info')}
+           'lte': USAGE.get('last_info'), 'rec': REC['info']}
     if include_slow:
         msg['pi'] = S.get('pi')
         msg['meta'] = S.get('meta')
@@ -539,6 +675,29 @@ class Handler(BaseHTTPRequestHandler):
         elif path == '/api/history':
             with cond:
                 self._json({k: list(v) for k, v in HIST.items()})
+        elif path == '/api/rec':
+            self._json(REC['info'])
+        elif path.startswith('/rec/'):
+            name = path[5:]
+            full = os.path.join(OPTS['rec_dir'], name)
+            if not re.fullmatch(r'[A-Za-z0-9._-]+\.mp4', name) or not os.path.isfile(full):
+                body = b'not found\n'
+                self._head(404, 'text/plain', len(body))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self._head(200, 'video/mp4', os.path.getsize(full))
+            self.send_header('Content-Disposition', 'attachment; filename="%s"' % name)
+            self.end_headers()
+            try:
+                with open(full, 'rb') as f:
+                    while True:
+                        chunk = f.read(262144)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
         elif path == '/api/events':
             with cond:
                 self._json(list(EVENTS))
@@ -581,12 +740,32 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
 
-    def _refuse(self):
-        self._head(405, 'text/plain', 20)
-        self.send_header('Allow', 'GET')
+    def _refuse(self, body_read=False):
+        n = int(self.headers.get('Content-Length') or 0)
+        if n and not body_read:
+            self.rfile.read(min(n, 65536))
+        self._head(405, 'text/plain', 27)
+        self.send_header('Allow', 'GET, POST')
         self.end_headers()
-        self.wfile.write(b'read-only dashboard\n')
-    do_POST = do_PUT = do_DELETE = do_PATCH = _refuse
+        self.wfile.write(b'read-only except recording\n')
+    do_PUT = do_DELETE = do_PATCH = _refuse
+
+    def do_POST(self):
+        # only the two recording buttons. A web page on another site cannot call this: the custom header
+        # forces a CORS preflight that this server never answers, and the Origin must be this dashboard.
+        path = urlparse(self.path).path
+        n = int(self.headers.get('Content-Length') or 0)
+        if n:
+            self.rfile.read(min(n, 65536))
+        origin = self.headers.get('Origin')
+        ok_origin = origin is None or urlparse(origin).netloc == self.headers.get('Host')
+        if (path not in ('/api/rec/start', '/api/rec/stop') or not ok_origin
+                or self.headers.get('X-Drone-Rec') != '1'
+                or not (self.headers.get('Content-Type') or '').startswith('application/json')):
+            return self._refuse(body_read=True)
+        ok, msg = rec_start() if path.endswith('start') else rec_stop()
+        rec_poll()
+        self._json({'ok': ok, 'msg': msg, 'rec': REC['info']})
 
 
 def main():
@@ -597,11 +776,16 @@ def main():
     ap.add_argument('--cells', type=int, default=3, help='cell count if the FC does not report it')
     ap.add_argument('--lte-iface', default='usb0', help='network interface of the 4G stick (for the data counter)')
     ap.add_argument('--data-file', default=OPTS['data_file'], help='where the 4G data totals are saved')
+    ap.add_argument('--rec-dir', default=OPTS['rec_dir'], help='where finished recordings wait to be sent to the laptop')
+    ap.add_argument('--rec-url', default=OPTS['rec_url'], help='camera stream the recorder reads (MediaMTX RTSP)')
+    ap.add_argument('--rec-max-min', type=int, default=OPTS['rec_max_min'], help='stop a recording after this many minutes')
     ap.add_argument('--journal-cmd', default='journalctl -fu drone-telemetry -n 1 -o cat --no-pager',
                     help="fallback source (old reader); 'off' to disable")
     args = ap.parse_args()
     OPTS['cells'] = args.cells
     OPTS['lte_iface'], OPTS['data_file'] = args.lte_iface, args.data_file
+    OPTS['rec_dir'], OPTS['rec_url'], OPTS['rec_max_min'] = args.rec_dir, args.rec_url, args.rec_max_min
+    rec_recover()
     threading.Thread(target=udp_listener, args=(args.udp_port,), daemon=True).start()
     if args.journal_cmd != 'off':
         threading.Thread(target=journal_reader, args=(shlex.split(args.journal_cmd),), daemon=True).start()

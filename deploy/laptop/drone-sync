@@ -1,0 +1,19 @@
+#!/bin/sh
+# drone-sync: copy finished drone recordings to this laptop, then delete them from the Pi.
+# Runs every 30 s from a systemd user timer; does nothing when the drone is off or unreachable.
+# Only files the dashboard has finished (top-level *.mp4) are copied; the one being recorded sits in .part/.
+PI="${DRONE_PI:-drone@100.74.229.8}"
+SRC="${DRONE_SRC:-/var/lib/drone-dashboard/recordings/}"
+DEST="${DRONE_DEST:-$HOME/Videos/drone}"
+SSH="ssh -i $HOME/.ssh/drone_sync -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=6"
+
+mkdir -p "$DEST"
+$SSH "$PI" true 2>/dev/null || exit 0
+before=$(find "$DEST" -maxdepth 1 -name '*.mp4' | wc -l)
+rsync -a --partial-dir=.rsync-partial --remove-source-files \
+      --include='*.mp4' --exclude='*' -e "$SSH" "$PI:$SRC" "$DEST/" || exit 0
+after=$(find "$DEST" -maxdepth 1 -name '*.mp4' | wc -l)
+if [ "$after" -gt "$before" ] && command -v notify-send >/dev/null 2>&1; then
+  notify-send "Drone" "$((after - before)) new video(s) saved in $DEST"
+fi
+exit 0
