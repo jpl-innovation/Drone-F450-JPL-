@@ -7,8 +7,10 @@ SRC="${DRONE_SRC:-/var/lib/drone-dashboard/recordings/}"
 DEST="${DRONE_DEST:-$HOME/Videos/drone}"
 SSH="ssh -i $HOME/.ssh/drone_sync -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=6"
 
-mkdir -p "$DEST"
+mkdir -p "$DEST/blackbox"
 $SSH "$PI" true 2>/dev/null || exit 0
+# black-box files (small, a few hundred KB): copy whenever the drone is reachable, keep them on the Pi too
+rsync -a --include='*.jsonl' --exclude='*' -e "$SSH" "$PI:/var/lib/drone-dashboard/blackbox/" "$DEST/blackbox/" 2>/dev/null
 # Only copy when the drone and this laptop are on the same local network (home Wi-Fi, same hotspot).
 # Over 4G a 10 min video is about 300 MB of SIM data. Set DRONE_SYNC_OVER_4G=1 to copy anyway.
 if [ -z "$DRONE_SYNC_OVER_4G" ]; then

@@ -34,7 +34,7 @@ from urllib.parse import parse_qs, urlparse
 
 INDEX_HTML = r'''__INDEX_HTML__'''
 
-VERSION = '2.4'
+VERSION = '2.5'
 cond = threading.Condition()
 S = {
     'seq': 0, 'tele': None, 'tele_t': None, 'src': None, 'udp_t': None,
@@ -47,7 +47,13 @@ HIST = {k: deque(maxlen=HIST_N) for k in ('t', 'v', 'a', 'm1', 'm2', 'm3', 'm4',
 HIST_LAST = {'t': 0.0}
 OPTS = {'cells': 3, 'lte_iface': 'usb0', 'data_file': '/var/lib/drone-dashboard/data.json',
         'rec_dir': '/var/lib/drone-dashboard/recordings', 'rec_url': 'rtsp://127.0.0.1:8554/cam',
-        'rec_max_min': 90, 'rec_min_free_gb': 1.0}
+        'rec_max_min': 90, 'rec_min_free_gb': 1.0, 'bb_dir': '/var/lib/drone-dashboard/blackbox'}
+
+# ---- black box: the last 2 minutes of telemetry at 10 Hz in memory. On any serious problem it is written to the SD
+# card at once (in case the power goes next), and 30 s later the data after the problem is added.
+BB = deque(maxlen=1200)
+BB_LAST = {'t': 0.0}
+BB_INC = {'file': None, 'until': 0.0, 'upto': 0.0}
 
 # ---- 4G data usage: bytes counted on the stick's network interface, saved so reboots do not lose them
 USAGE = {'since': None, 'total': [0, 0], 'days': {}, 'last': None, 'boot': None, 'session': [0, 0],
@@ -154,6 +160,62 @@ def add_event(level, msg):
         EVENTS.append({'id': EV['next'], 'ts': time.time(), 'level': level, 'msg': msg})
         EV['next'] += 1
         cond.notify_all()
+    if level == 'bad':
+        threading.Thread(target=bb_trigger, args=(msg,), daemon=True).start()
+
+
+def bb_rows(after):
+    with cond:
+        return [r for r in BB if r['ts'] > after]
+
+
+def bb_write(path, rows, mode):
+    with open(path, mode) as f:
+        for r in rows:
+            f.write(json.dumps(r, separators=(',', ':')) + '\n')
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def bb_trigger(msg):
+    now = time.time()
+    try:
+        with cond:
+            inc = dict(BB_INC)
+        if inc['file'] and now < inc['until']:  # already saving one: note the new problem in it
+            bb_write(inc['file'], [{'ts': now, 'event': msg}], 'a')
+            return
+        os.makedirs(OPTS['bb_dir'], exist_ok=True)
+        path = os.path.join(OPTS['bb_dir'], time.strftime('blackbox-%Y-%m-%d_%H-%M-%S.jsonl'))
+        rows = bb_rows(0)
+        head = {'ts': now, 'event': msg, 'pi': S.get('pi'), 'meta': S.get('meta'), 'version': VERSION}
+        bb_write(path, [head] + rows, 'w')
+        with cond:
+            BB_INC.update(file=path, until=now + 30, upto=rows[-1]['ts'] if rows else now)
+        add_event('warn', 'Black box saved to the SD card: ' + os.path.basename(path))
+    except Exception as exc:
+        print('black box:', exc, file=sys.stderr, flush=True)
+
+
+def bb_loop():
+    # adds the data after the problem, then closes the file
+    while True:
+        time.sleep(1)
+        with cond:
+            inc = dict(BB_INC)
+        if not inc['file']:
+            continue
+        try:
+            rows = bb_rows(inc['upto'])
+            if rows:
+                bb_write(inc['file'], rows, 'a')
+                with cond:
+                    BB_INC['upto'] = rows[-1]['ts']
+        except Exception as exc:
+            print('black box:', exc, file=sys.stderr, flush=True)
+        if time.time() >= inc['until']:
+            with cond:
+                BB_INC['file'] = None
 
 
 def arm_index():
@@ -233,6 +295,11 @@ def store_tele(tele, src):
         S['tele_t'] = now
         S['src'] = src
         S['seq'] += 1
+        if now - BB_LAST['t'] >= 0.1:  # black box at 10 Hz
+            BB_LAST['t'] = now
+            BB.append({'ts': round(time.time(), 2), 'armed': S.get('armed'), 'att': tele.get('att'), 'bat': tele.get('bat'),
+                       'motors': tele.get('motors'), 'rc': tele.get('rc'), 'rssi': tele.get('rssi'),
+                       'alt': tele.get('alt'), 'status': tele.get('status'), 'imu': tele.get('imu'), 'gps': tele.get('gps')})
         if now - HIST_LAST['t'] >= 0.2:  # history at 5 Hz
             HIST_LAST['t'] = now
             bat = tele.get('bat') or {}
@@ -428,8 +495,11 @@ def rec_finish(reason):
     else:
         if part and os.path.exists(part):
             os.remove(part)
-        REC['err'] = 'Nothing was recorded' + (': ' + tail if tail else '. Is the camera working?')
-        add_event('bad', REC['err'])
+        if any(k in tail for k in ('Connection refused', '404', 'Not Found', 'timed out', 'Server returned')):
+            REC['err'] = 'Nothing recorded: the camera stream is not running (check the camera / mediamtx)'
+        else:
+            REC['err'] = 'Nothing recorded' + (': ' + tail if tail else '. Is the camera working?')
+        add_event('warn', REC['err'])
 
 
 def rec_start():
@@ -779,18 +849,21 @@ def main():
     ap.add_argument('--rec-dir', default=OPTS['rec_dir'], help='where finished recordings wait to be sent to the laptop')
     ap.add_argument('--rec-url', default=OPTS['rec_url'], help='camera stream the recorder reads (MediaMTX RTSP)')
     ap.add_argument('--rec-max-min', type=int, default=OPTS['rec_max_min'], help='stop a recording after this many minutes')
+    ap.add_argument('--bb-dir', default=OPTS['bb_dir'], help='where black-box files are saved when something goes wrong')
     ap.add_argument('--journal-cmd', default='journalctl -fu drone-telemetry -n 1 -o cat --no-pager',
                     help="fallback source (old reader); 'off' to disable")
     args = ap.parse_args()
     OPTS['cells'] = args.cells
     OPTS['lte_iface'], OPTS['data_file'] = args.lte_iface, args.data_file
     OPTS['rec_dir'], OPTS['rec_url'], OPTS['rec_max_min'] = args.rec_dir, args.rec_url, args.rec_max_min
+    OPTS['bb_dir'] = args.bb_dir
     rec_recover()
     threading.Thread(target=udp_listener, args=(args.udp_port,), daemon=True).start()
     if args.journal_cmd != 'off':
         threading.Thread(target=journal_reader, args=(shlex.split(args.journal_cmd),), daemon=True).start()
     threading.Thread(target=pi_health_loop, daemon=True).start()
     threading.Thread(target=usage_loop, daemon=True).start()
+    threading.Thread(target=bb_loop, daemon=True).start()
     threading.Thread(target=monitor_loop, daemon=True).start()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
