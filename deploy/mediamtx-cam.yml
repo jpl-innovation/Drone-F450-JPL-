@@ -10,7 +10,7 @@ hlsAddress: 127.0.0.1:8888      # only Tailscale Funnel (port 8443) reaches it
 paths:
   cam:
     source: rpiCamera
-    sourceOnDemand: yes         # camera only runs while someone is watching
+    sourceOnDemand: no          # camera always runs, so it records from power-on
     rpiCameraWidth: 1280
     rpiCameraHeight: 720
     rpiCameraFPS: 60
@@ -19,3 +19,11 @@ paths:
     rpiCameraIDRPeriod: 60
     rpiCameraAfMode: continuous
     rpiCameraFlickerPeriod: 10000   # 50 Hz mains (Vietnam)
+    # Always record to the Pi's SD card (fmp4, a new file every 10 min, nothing deleted by MediaMTX).
+    # Parts are flushed every second, so a power cut loses about 1 s. 4 Mbit/s is about 1.8 GB per hour.
+    record: yes
+    recordPath: /home/drone/recordings/%path/%Y-%m-%d_%H-%M-%S-%f
+    recordFormat: fmp4
+    recordPartDuration: 1s
+    recordSegmentDuration: 10m
+    recordDeleteAfter: 0s
